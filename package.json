@@ -1,0 +1,19 @@
+{
+  "name": "million-pixels",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A global one-million-pixel advertising board and advertiser inquiry platform.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "check": "node --check server.js && node --check public/app.js",
+    "test": "npm run check"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "pg": "^8.16.3"
+  }
+}
