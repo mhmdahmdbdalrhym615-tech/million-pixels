@@ -4,11 +4,52 @@ const PORT=Number(process.env.PORT||3000),ROOT=path.join(__dirname,'public'),MAX
 let pool=null;
 if(process.env.DATABASE_URL){const {Pool}=require('pg');pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.PGSSLMODE==='require'?{rejectUnauthorized:false}:false,max:5,connectionTimeoutMillis:10000})}
 const schema=`
-CREATE TABLE IF NOT EXISTS advertiser_requests(id BIGSERIAL PRIMARY KEY,business_name VARCHAR(120) NOT NULL,contact_name VARCHAR(120) NOT NULL,email VARCHAR(254) NOT NULL,website_url VARCHAR(500) NOT NULL,message VARCHAR(1500) NOT NULL DEFAULT '',x INTEGER NOT NULL CHECK(x>=0 AND x<1000),y INTEGER NOT NULL CHECK(y>=0 AND y<1000),width INTEGER NOT NULL CHECK(width>0 AND width<=1000),height INTEGER NOT NULL CHECK(height>0 AND height<=1000),status VARCHAR(24) NOT NULL DEFAULT 'pending_review',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),CHECK(x+width<=1000),CHECK(y+height<=1000));
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+CREATE TABLE IF NOT EXISTS advertiser_requests(
+ id BIGSERIAL PRIMARY KEY,
+ idempotency_key UUID UNIQUE,
+ request_hash CHAR(64),
+ business_name VARCHAR(120) NOT NULL,
+ contact_name VARCHAR(120) NOT NULL,
+ email VARCHAR(254) NOT NULL,
+ website_url VARCHAR(500) NOT NULL,
+ message VARCHAR(1500) NOT NULL DEFAULT '',
+ x INTEGER NOT NULL CHECK(x>=0 AND x<1000),
+ y INTEGER NOT NULL CHECK(y>=0 AND y<1000),
+ width INTEGER NOT NULL CHECK(width>0 AND width<=1000),
+ height INTEGER NOT NULL CHECK(height>0 AND height<=1000),
+ status VARCHAR(24) NOT NULL DEFAULT 'pending_review',
+ created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ CHECK(x+width<=1000),
+ CHECK(y+height<=1000)
+);
+ALTER TABLE advertiser_requests ADD COLUMN IF NOT EXISTS idempotency_key UUID;
+ALTER TABLE advertiser_requests ADD COLUMN IF NOT EXISTS request_hash CHAR(64);
+CREATE UNIQUE INDEX IF NOT EXISTS advertiser_requests_idempotency_key_uidx ON advertiser_requests(idempotency_key);
 CREATE INDEX IF NOT EXISTS advertiser_requests_status_idx ON advertiser_requests(status);
-CREATE TABLE IF NOT EXISTS published_ads(id BIGSERIAL PRIMARY KEY,request_id BIGINT NOT NULL UNIQUE REFERENCES advertiser_requests(id) ON DELETE CASCADE,business_name VARCHAR(120) NOT NULL,image_url VARCHAR(800) NOT NULL,target_url VARCHAR(500) NOT NULL,alt_text VARCHAR(180) NOT NULL,x INTEGER NOT NULL CHECK(x>=0 AND x<1000),y INTEGER NOT NULL CHECK(y>=0 AND y<1000),width INTEGER NOT NULL CHECK(width>0 AND width<=1000),height INTEGER NOT NULL CHECK(height>0 AND height<=1000),created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),CHECK(x+width<=1000),CHECK(y+height<=1000),CONSTRAINT published_ads_no_overlap EXCLUDE USING gist(int4range(x,x+width,'[)') WITH &&,int4range(y,y+height,'[)') WITH &&));
+CREATE TABLE IF NOT EXISTS published_ads(
+ id BIGSERIAL PRIMARY KEY,
+ request_id BIGINT NOT NULL UNIQUE REFERENCES advertiser_requests(id) ON DELETE CASCADE,
+ business_name VARCHAR(120) NOT NULL,
+ image_url VARCHAR(800) NOT NULL,
+ target_url VARCHAR(500) NOT NULL,
+ alt_text VARCHAR(180) NOT NULL,
+ x INTEGER NOT NULL CHECK(x>=0 AND x<1000),
+ y INTEGER NOT NULL CHECK(y>=0 AND y<1000),
+ width INTEGER NOT NULL CHECK(width>0 AND width<=1000),
+ height INTEGER NOT NULL CHECK(height>0 AND height<=1000),
+ created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ CHECK(x+width<=1000),
+ CHECK(y+height<=1000),
+ CONSTRAINT published_ads_no_overlap EXCLUDE USING gist(
+   int4range(x,x+width,'[)') WITH &&,
+   int4range(y,y+height,'[)') WITH &&
+ )
+);
 `;
 const attempts=new Map();
+const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function validIdempotencyKey(value){return typeof value==='string'&&UUID_RE.test(value)}
 function send(res,status,data){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});res.end(JSON.stringify(data))}
 function read(req){return new Promise((ok,no)=>{let s='';req.on('data',c=>{s+=c;if(Buffer.byteLength(s)>MAX){no(Error('large'));req.destroy()}});req.on('end',()=>{try{ok(JSON.parse(s||'{}'))}catch{no(Error('json'))}});req.on('error',no)})}
 const clean=(v,n)=>typeof v==='string'?v.trim().slice(0,n):'';
@@ -26,7 +67,33 @@ async function handle(req,res){
  const u=new URL(req.url,'http://localhost'),p=decodeURIComponent(u.pathname),ip=req.socket.remoteAddress||'unknown';
  if(p==='/api/health'&&req.method==='GET')return send(res,200,{ok:true,databaseConfigured:!!pool,adminConfigured:configured()});
  if(p==='/api/ads'&&req.method==='GET'){if(!pool)return send(res,200,{ads:[]});const q=await pool.query('SELECT id,business_name AS "businessName",image_url AS "imageUrl",target_url AS "targetUrl",alt_text AS "altText",x,y,width,height FROM published_ads ORDER BY created_at');return send(res,200,{ads:q.rows})}
- if(p==='/api/requests'&&req.method==='POST'){if(!pool)return send(res,503,{error:'قاعدة البيانات غير متصلة.'});if(!rate('r:'+ip,8,3600000))return send(res,429,{error:'محاولات كثيرة. حاول لاحقًا.'});let b;try{b=await read(req)}catch(e){return send(res,e.message==='large'?413:400,{error:'بيانات غير صالحة.'})}const {d,bad}=validate(b);if(bad.length)return send(res,422,{error:'راجع بيانات النموذج.',fields:bad});const q=await pool.query('SELECT 1 FROM published_ads WHERE NOT(x+width<=$1 OR $1+$3<=x OR y+height<=$2 OR $2+$4<=y) LIMIT 1',[d.x,d.y,d.width,d.height]);if(q.rowCount)return send(res,409,{error:'المساحة المختارة غير متاحة.'});const r=await pool.query('INSERT INTO advertiser_requests(business_name,contact_name,email,website_url,message,x,y,width,height) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id,created_at',[d.businessName,d.contactName,d.email,d.websiteUrl,d.message,d.x,d.y,d.width,d.height]);return send(res,201,{ok:true,requestId:r.rows[0].id,status:'pending_review',createdAt:r.rows[0].created_at})}
+ if(p==='/api/requests'&&req.method==='POST'){
+  if(!pool)return send(res,503,{error:'قاعدة البيانات غير متصلة.'});
+  if(!sameOrigin(req))return send(res,403,{error:'طلب غير مسموح.'});
+  if(!rate('r:'+ip,8,3600000))return send(res,429,{error:'محاولات كثيرة. حاول لاحقًا.'});
+  const idempotencyKey=String(req.headers['idempotency-key']||'');
+  if(!validIdempotencyKey(idempotencyKey))return send(res,400,{error:'معرّف المحاولة غير صالح. أعد تحميل الصفحة.'});
+  let b;try{b=await read(req)}catch(e){return send(res,e.message==='large'?413:400,{error:'بيانات غير صالحة.'})}
+  const {d,bad}=validate(b);
+  if(bad.length)return send(res,422,{error:'راجع بيانات النموذج.',fields:bad});
+  const requestHash=crypto.createHash('sha256').update(JSON.stringify(d)).digest('hex');
+  const prior=await pool.query('SELECT id,created_at,request_hash FROM advertiser_requests WHERE idempotency_key=$1',[idempotencyKey]);
+  if(prior.rowCount){
+   if(prior.rows[0].request_hash!==requestHash)return send(res,409,{error:'تغيّرت بيانات محاولة الإرسال. لا نعيد استخدامها منعًا لتكرار الطلب.'});
+   return send(res,200,{ok:true,requestId:prior.rows[0].id,status:'pending_review',createdAt:prior.rows[0].created_at,duplicate:true});
+  }
+  const q=await pool.query('SELECT 1 FROM published_ads WHERE NOT(x+width<=$1 OR $1+$3<=x OR y+height<=$2 OR $2+$4<=y) LIMIT 1',[d.x,d.y,d.width,d.height]);
+  if(q.rowCount)return send(res,409,{error:'المساحة المختارة غير متاحة.'});
+  const r=await pool.query(
+   'INSERT INTO advertiser_requests(idempotency_key,request_hash,business_name,contact_name,email,website_url,message,x,y,width,height) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (idempotency_key) DO NOTHING RETURNING id,created_at',
+   [idempotencyKey,requestHash,d.businessName,d.contactName,d.email,d.websiteUrl,d.message,d.x,d.y,d.width,d.height]
+  );
+  if(r.rowCount)return send(res,201,{ok:true,requestId:r.rows[0].id,status:'pending_review',createdAt:r.rows[0].created_at});
+  const duplicate=await pool.query('SELECT id,created_at,request_hash FROM advertiser_requests WHERE idempotency_key=$1',[idempotencyKey]);
+  if(!duplicate.rowCount)return send(res,503,{error:'تعذر تأكيد حفظ الطلب. أعد المحاولة بنفس الصفحة.'});
+  if(duplicate.rows[0].request_hash!==requestHash)return send(res,409,{error:'تغيّرت بيانات محاولة الإرسال. لا نعيد استخدامها منعًا لتكرار الطلب.'});
+  return send(res,200,{ok:true,requestId:duplicate.rows[0].id,status:'pending_review',createdAt:duplicate.rows[0].created_at,duplicate:true});
+ }
  if(p==='/api/admin/session'&&req.method==='GET')return send(res,admin(req)?200:401,{authenticated:admin(req)});
  if(p==='/api/admin/login'&&req.method==='POST'){if(!configured())return send(res,503,{error:'إعدادات المسؤول غير مكتملة.'});if(!sameOrigin(req))return send(res,403,{error:'طلب غير مسموح.'});if(!rate('l:'+ip,6,900000))return send(res,429,{error:'محاولات دخول كثيرة.'});let b;try{b=await read(req)}catch{return send(res,400,{error:'بيانات غير صالحة.'})}const a=crypto.createHash('sha256').update(clean(b.password,300)).digest(),z=crypto.createHash('sha256').update(process.env.ADMIN_PASSWORD).digest();if(!crypto.timingSafeEqual(a,z))return send(res,401,{error:'كلمة المرور غير صحيحة.'});const secure=process.env.NODE_ENV==='production'?'; Secure':'';res.setHeader('Set-Cookie',COOKIE+'='+token()+'; HttpOnly; SameSite=Strict; Path=/; Max-Age='+TTL+secure);return send(res,200,{ok:true})}
  if(p==='/api/admin/logout'&&req.method==='POST'){if(!sameOrigin(req))return send(res,403,{error:'طلب غير مسموح.'});const secure=process.env.NODE_ENV==='production'?'; Secure':'';res.setHeader('Set-Cookie',COOKIE+'=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'+secure);return send(res,200,{ok:true})}
@@ -36,4 +103,4 @@ async function handle(req,res){
 }
 async function start(){if(pool){await pool.query(schema);console.log('Database schema ready')}else console.warn('DATABASE_URL missing: database features disabled');if(!configured())console.warn('Admin login disabled: configure ADMIN_PASSWORD and SESSION_SECRET');const s=http.createServer((q,r)=>handle(q,r).catch(e=>{console.error(e);if(!r.headersSent)send(r,500,{error:'خطأ غير متوقع.'})}));s.requestTimeout=15000;s.headersTimeout=10000;s.listen(PORT,'0.0.0.0',()=>console.log('Million Pixels on '+PORT));const stop=async()=>{s.close();if(pool)await pool.end();process.exit(0)};process.on('SIGTERM',stop);process.on('SIGINT',stop)}
 if(require.main===module)start().catch(e=>{console.error(e);process.exit(1)});
-module.exports={validate};
+module.exports={validate,validIdempotencyKey};
