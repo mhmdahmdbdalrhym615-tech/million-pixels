@@ -1,3 +1,5 @@
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
 CREATE TABLE IF NOT EXISTS advertiser_requests (
  id BIGSERIAL PRIMARY KEY,
  idempotency_key UUID UNIQUE,
