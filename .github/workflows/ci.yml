@@ -2,7 +2,7 @@ name: Validate Million Pixels
 
 on:
   push:
-    branches: [main, feat/durable-request-retries-node26]
+    branches: [main, feat/durable-request-retries-node26, test/postgres-end-to-end-ci]
   pull_request:
     branches: [main]
 
@@ -12,6 +12,22 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: millionpixels_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d millionpixels_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/millionpixels_test
     steps:
       - name: Configure Git object format
         run: git config --global init.defaultObjectFormat sha256
@@ -27,5 +43,5 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
-      - name: Run validation tests
+      - name: Run unit and PostgreSQL integration tests
         run: npm test
