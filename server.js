@@ -66,6 +66,7 @@ function serve(res,p){const file=path.resolve(ROOT,'.'+(p==='/'?'/index.html':p)
 async function handle(req,res){
  const u=new URL(req.url,'http://localhost'),p=decodeURIComponent(u.pathname),ip=req.socket.remoteAddress||'unknown';
  if(p==='/api/health'&&req.method==='GET')return send(res,200,{ok:true,databaseConfigured:!!pool,adminConfigured:configured()});
+ if(p==='/api/ready'&&req.method==='GET'){if(!pool)return send(res,503,{ok:false,databaseConfigured:false});await pool.query('SELECT 1');return send(res,200,{ok:true,databaseConfigured:true})}
  if(p==='/api/ads'&&req.method==='GET'){if(!pool)return send(res,200,{ads:[]});const q=await pool.query('SELECT id,business_name AS "businessName",image_url AS "imageUrl",target_url AS "targetUrl",alt_text AS "altText",x,y,width,height FROM published_ads ORDER BY created_at');return send(res,200,{ads:q.rows})}
  if(p==='/api/requests'&&req.method==='POST'){
   if(!pool)return send(res,503,{error:'قاعدة البيانات غير متصلة.'});
