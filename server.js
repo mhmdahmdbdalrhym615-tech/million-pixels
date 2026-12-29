@@ -4,6 +4,7 @@ const PORT=Number(process.env.PORT||3000),ROOT=path.join(__dirname,'public'),MAX
 let pool=null;
 if(process.env.DATABASE_URL){const {Pool}=require('pg');pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.PGSSLMODE==='require'?{rejectUnauthorized:false}:false,max:5,connectionTimeoutMillis:10000})}
 const schema=`
+CREATE EXTENSION IF NOT EXISTS btree_gist;
 CREATE TABLE IF NOT EXISTS advertiser_requests(
  id BIGSERIAL PRIMARY KEY,
  idempotency_key UUID UNIQUE,
