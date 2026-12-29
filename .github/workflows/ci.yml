@@ -13,15 +13,24 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      # The repository uses Git SHA-256 object IDs. Configure the runner's
+      # default before actions/checkout initializes its local repository.
+      - name: Configure Git object format
+        run: git config --global init.defaultObjectFormat sha256
+
       - name: Check out main branch
         uses: actions/checkout@v4
         with:
           ref: main
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
+
       - name: Install dependencies
-        run: npm install
+        run: npm install --no-audit --no-fund
+
       - name: Check JavaScript syntax and server
         run: npm test
